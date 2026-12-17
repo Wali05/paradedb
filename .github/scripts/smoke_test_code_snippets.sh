@@ -118,6 +118,21 @@ create_snippet_synonyms() {
   esac
 }
 
+create_snippet_chunks() {
+  local snippet_file="$1"
+  case "${snippet_file##*/}" in
+    reference__vector__chunked-search__group-001.*)
+      run_psql_file "${VERIFY_DIR}/fixtures/chunks-drop.sql"
+      ;;
+    reference__vector__chunked-search__group-002.*)
+      run_psql_file "${VERIFY_DIR}/fixtures/chunks-table.sql"
+      ;;
+    reference__vector__chunked-search__*)
+      run_psql_file "${VERIFY_DIR}/fixtures/chunks.sql"
+      ;;
+  esac
+}
+
 python3 "${SCRIPT_DIR}/extract_code_snippets.py"
 
 # Make the external-index fixtures available to every ORM harness.
@@ -131,6 +146,7 @@ if has_target sql; then
     rel_snippet="${snippet_file#"$REPO_ROOT"/}"
 
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
 
     if ! grep -Fq 'CREATE INDEX' "$snippet_file"; then
       create_snippet_indexes
@@ -158,7 +174,7 @@ if has_target django; then
 
   echo "Installing Django ParadeDB client from PyPI..."
   PIP_DISABLE_PIP_VERSION_CHECK=1 "$PYTHON_BIN" -m pip install --quiet --upgrade \
-    "django-paradedb==0.20.0" \
+    "django-paradedb==0.21.0" \
     "django~=6.1.0" \
     "django-cte>=2.0" \
     "psycopg[binary]"
@@ -167,6 +183,7 @@ if has_target django; then
     rel_snippet="${snippet_file#"$REPO_ROOT"/}"
 
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
     if [[ $snippet_file == *reference__full-text__synonyms__* ]]; then
       create_snippet_synonyms "$snippet_file"
     fi
@@ -199,7 +216,7 @@ if has_target rails; then
   echo "Installing rails-paradedb from RubyGems..."
   GEM_HOME="$RUBY_GEM_HOME" GEM_PATH="$RUBY_GEM_HOME" \
     gem install --silent --no-document --install-dir "$RUBY_GEM_HOME" \
-    "rails-paradedb:0.18.0" \
+    "rails-paradedb:0.19.0" \
     "pg" \
     "json:<3"
 
@@ -207,6 +224,7 @@ if has_target rails; then
     rel_snippet="${snippet_file#"$REPO_ROOT"/}"
 
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
     if [[ $snippet_file == *reference__full-text__synonyms__* ]]; then
       create_snippet_synonyms "$snippet_file"
     fi
@@ -246,13 +264,14 @@ if has_target sqlalchemy; then
 
   echo "Installing SQLAlchemy ParadeDB client from PyPI..."
   PIP_DISABLE_PIP_VERSION_CHECK=1 "$PYTHON_BIN" -m pip install --quiet --upgrade \
-    "sqlalchemy-paradedb==0.19.0" \
+    "sqlalchemy-paradedb==0.20.0" \
     "psycopg[binary]"
 
   while IFS= read -r snippet_file; do
     rel_snippet="${snippet_file#"$REPO_ROOT"/}"
 
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
     if [[ $snippet_file == *reference__full-text__synonyms__* ]]; then
       create_snippet_synonyms "$snippet_file"
     fi
@@ -263,7 +282,7 @@ if has_target sqlalchemy; then
 
     if {
       cat <<PY
-from sqlalchemy_snippet_harness import MockItem, MockItemGeo, MockItemPath, Order, ArrayDemo, ShopSynonym, Synonym, engine
+from sqlalchemy_snippet_harness import MockItem, MockItemGeo, MockItemPath, Order, ArrayDemo, ShopSynonym, Synonym, DocumentChunk, engine
 
 # Source: $rel_snippet
 PY
@@ -286,7 +305,7 @@ if has_target drizzle; then
   # Keep the Drizzle version aligned with the integration's peer dependency.
   # Skip peer resolution for Drizzle's unused optional integrations (e.g. effect).
   npm --prefix "$JAVASCRIPT_ENV_DIR" install --legacy-peer-deps \
-    "@paradedb/drizzle-paradedb@0.10.0" \
+    "@paradedb/drizzle-paradedb@0.11.0" \
     "drizzle-orm@1.0.0-rc.6" \
     "drizzle-kit@1.0.0-rc.6" \
     "postgres" \
@@ -298,6 +317,7 @@ if has_target drizzle; then
     run_psql_file "${SCRIPT_DIR}/bootstrap_code_snippet_tables.sql"
     create_snippet_synonyms "$snippet_file"
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
 
     if ! grep -Eq 'paradedbIndex|CREATE INDEX' "$snippet_file"; then
       create_snippet_indexes
@@ -331,7 +351,7 @@ if has_target efcore; then
   echo "Installing ParadeDB.EntityFrameworkCore from NuGet..."
   dotnet new console --framework net11.0 --output "$CSHARP_ENV_DIR" >/dev/null
   dotnet add "$CSHARP_ENV_DIR" package ParadeDB.EntityFrameworkCore \
-    --version 0.8.0 \
+    --version 0.9.0 \
     >/dev/null
   dotnet restore "$CSHARP_ENV_DIR" -p:NuGetAudit=false >/dev/null
 
@@ -341,6 +361,7 @@ if has_target efcore; then
     run_psql_file "${SCRIPT_DIR}/bootstrap_code_snippet_tables.sql"
     create_snippet_synonyms "$snippet_file"
     drop_snippet_indexes
+    create_snippet_chunks "$snippet_file"
     if ! grep -Eq 'CREATE INDEX|modelBuilder\.' "$snippet_file"; then
       create_snippet_indexes
     fi

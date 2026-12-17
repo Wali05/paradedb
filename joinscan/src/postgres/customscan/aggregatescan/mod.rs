@@ -34,11 +34,13 @@ use crate::gucs::WorkMem;
 use crate::postgres::customscan::orderby::validate_topk_compatibility;
 use crate::postgres::node::{MutateControl, NodeExt};
 use crate::postgres::search_operator_relations;
+use crate::scan::info::ScanMode;
 pub use planner::postgres::customscan::aggregatescan::{
     AggIndexInfo, AggregateType, CustomScanBuildError, CustomScanClause, GroupByClause,
     GroupingColumn, GroupingPushdownDeclineReason, TargetListEntry, aggregate_type, build, exec,
     explain, filterquery, groupby, json_rewrite, limit_offset, orderby, searchquery, targetlist,
 };
+use planner::postgres::customscan::vector_cost::VectorParallelInputs;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -770,6 +772,10 @@ impl CustomScan for AggregateScan {
                             // rejects DATE(timestamptz) and non-bare timestamp expressions.
                             || (!has_paradedb_agg && builder.args().has_date_group())
                             || groupby::has_ungrouped_column(builder.args())
+                            // The Tantivy backend writes only the key into its slot, so it
+                            // cannot return a cast of the key. Its own check still declines
+                            // a cast that this routing misses.
+                            || groupby::has_undecodable_key_cast(builder.args())
                     };
                 let use_datafusion = use_datafusion && (!has_paradedb_agg || pdb_route.is_some());
                 if use_datafusion {
@@ -882,6 +888,20 @@ impl CustomScan for AggregateScan {
                 let best_path = builder.args().best_path;
                 let root = builder.args().root;
 
+                if let PrivateData::DataFusion {
+                    plan,
+                    vector_parallel_inputs,
+                    ..
+                } = builder.custom_private_mut()
+                    && parallel_mode_ok
+                    && plan.is_standalone_vector_distinct()
+                    && let RelNode::Scan(source) = plan
+                    && let ScanMode::Standard { query } = &source.scan_info.mode
+                {
+                    *vector_parallel_inputs =
+                        VectorParallelInputs::for_scan(&source.scan_info, query).map(Box::new);
+                }
+
                 unsafe {
                     if parallel_mode_ok && !(*root).glob.is_null() {
                         (*(*root).glob).parallelModeNeeded = true;
@@ -986,6 +1006,7 @@ impl CustomScan for AggregateScan {
                 topk,
                 having_filter,
                 parallel_mode_ok,
+                vector_parallel_inputs,
                 ..
             } => {
                 let (custom_exprs, custom_scan_tlist) = unsafe {
@@ -1003,6 +1024,7 @@ impl CustomScan for AggregateScan {
                     runtime_context: None,
                     runtime: None,
                     physical_plan: None,
+                    physical_task_ctx: None,
                     stream: None,
                     current_batch: None,
                     batch_row_idx: 0,
@@ -1012,6 +1034,7 @@ impl CustomScan for AggregateScan {
                     pdb_root_having: None,
                     pdb_agg_json: None,
                     mpp: MppLifecycle::from_plan(parallel_mode_ok),
+                    vector_parallel_inputs,
                     launch_timing: None,
                     spilled: Arc::new(AtomicBool::new(false)),
                 };
@@ -1400,6 +1423,7 @@ impl AggregateScan {
             &mut df_state.stream,
             &mut df_state.current_batch,
             &mut df_state.physical_plan,
+            &mut df_state.physical_task_ctx,
             &mut df_state.runtime,
             &mut df_state.mpp,
             &df_state.spilled,
@@ -1558,6 +1582,7 @@ impl AggregateScan {
             };
             get_plan_with_merged_metrics(
                 &plan,
+                df_state.physical_task_ctx.as_ref(),
                 df_state.mpp.is_active(),
                 df_state.runtime.is_some(),
                 explainer,
@@ -1593,21 +1618,22 @@ impl AggregateScan {
                     build_physical_plan(ctx, built.logical).await
                 })
             };
-            let plan_result =
-                if let Some(budget) = mpp_budget(df_state.mpp.is_eligible(), &df_state.plan) {
-                    // EXPLAIN-time: skip the DSM gRPC channel resolver install (no execution).
-                    // Plan against the cap first; fall back to serial when launch would not run (#5784).
-                    match build_with(&Self::build_mpp_plan_context(
-                        budget,
-                        MppMetricsCollection::Disabled,
-                    )) {
-                        Ok(mpp_plan) if mpp_plan_has_data_parallelism(&mpp_plan) => Ok(mpp_plan),
-                        Ok(_) => build_with(&create_aggregate_session_context()),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    build_with(&create_aggregate_session_context())
-                };
+            let budget = mpp_budget(df_state.mpp.is_eligible(), &df_state.plan)
+                .filter(|budget| df_state.vector_allows_mpp(budget));
+            let plan_result = if let Some(budget) = budget {
+                // EXPLAIN-time: skip the DSM gRPC channel resolver install (no execution).
+                // Plan against the cap first; fall back to serial when launch would not run (#5784).
+                match build_with(&Self::build_mpp_plan_context(
+                    budget,
+                    MppMetricsCollection::Disabled,
+                )) {
+                    Ok(mpp_plan) if mpp_plan_has_data_parallelism(&mpp_plan) => Ok(mpp_plan),
+                    Ok(_) => build_with(&create_aggregate_session_context()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                build_with(&create_aggregate_session_context())
+            };
             match plan_result {
                 Ok(p) => p,
                 Err(e) => {
@@ -2120,6 +2146,7 @@ impl AggregateScan {
             multi_table_clause_count,
             having_filter,
             parallel_mode_ok,
+            vector_parallel_inputs: None,
         });
         // The scan returns its rows in ORDER BY order, so Postgres can put its
         // Limit straight on top instead of sorting the K rows again.
@@ -2366,6 +2393,7 @@ impl AggregateScan {
                     .as_ref()
                     .expect("DataFusion state must be initialized");
                 unsafe { exec_mpp_budget(estate, df_state.mpp.is_eligible(), &df_state.plan) }
+                    .filter(|budget| df_state.vector_allows_mpp(budget))
             };
 
             // On an MPP attempt, layer the distributed planner over the aggregate
@@ -2497,6 +2525,7 @@ impl AggregateScan {
                 ));
                 Arc::new(clone_task_context_with_config(&task_ctx, cfg))
             };
+            df_state.physical_task_ctx = Some(Arc::clone(&task_ctx));
             let stream = {
                 let _guard = runtime.enter();
                 match physical_plan.execute(0, task_ctx) {

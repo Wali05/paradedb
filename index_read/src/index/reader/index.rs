@@ -71,7 +71,8 @@ use tantivy::collector::{Collector, SegmentCollector, SortKeyComputer, TopDocs};
 use tantivy::columnar::Cardinality;
 use tantivy::index::{Index, Order, SegmentId, SegmentMetaInventory};
 use tantivy::query::{
-    ConstScoreQuery, EnableScoring, QueryParser, Scorer, UnpositionedScorer, Weight,
+    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, QueryParser, Scorer,
+    UnpositionedScorer, Weight,
 };
 use tantivy::schema::Field;
 use tantivy::snippet::SnippetGenerator;
@@ -1523,15 +1524,20 @@ impl SearchIndexReader {
         self
     }
 
-    /// Pruning keeps deciding from the original query input, which stays correct because a
-    /// further AND never makes a rejected segment match. The compiled query is kept as is: it may
-    /// contain Params resolved with an execution ExprContext.
-    pub fn inject_and_query(&mut self, additional_query: Box<dyn Query>) {
-        let orig_query = self.query.box_clone();
-        self.query = Arc::new(tantivy::query::BooleanQuery::new(vec![
-            (tantivy::query::Occur::Must, orig_query),
-            (tantivy::query::Occur::Must, additional_query),
-        ]));
+    /// Conjoin a zero-scoring filter without changing how the original query computes scores.
+    pub fn inject_filter(&mut self, filter: Box<dyn Query>) {
+        let mut query = self.query.box_clone();
+        if self.need_scores && query.is::<BooleanQuery>() {
+            // Flattening the conjunction can change the order of floating-point score additions.
+            query = Box::new(BoostQuery::new(query, 1.0));
+        }
+        self.inject_and_query(query, filter);
+    }
+
+    /// Pruning still uses the original query input because adding a conjunction can only
+    /// narrow the result. Keep the compiled query so resolved Params are preserved.
+    fn inject_and_query(&mut self, query: Box<dyn Query>, additional_query: Box<dyn Query>) {
+        self.query = Arc::new(BooleanQuery::intersection(vec![query, additional_query]));
         self.pruning_estimate = OnceLock::new();
         self.estimate_from_statistics = false;
     }
@@ -1540,7 +1546,7 @@ impl SearchIndexReader {
     /// further AND never makes a rejected segment match. The compiled query is kept as is: it may
     /// contain Params resolved with an execution ExprContext.
     pub fn and_query(mut self, additional_query: Box<dyn Query>) -> Self {
-        self.inject_and_query(additional_query);
+        self.inject_and_query(self.query.box_clone(), additional_query);
         self
     }
 
@@ -2742,12 +2748,12 @@ impl SearchIndexReader {
                     .with_probe_params(probe_params(self))
                     .with_max_scan_levels(max_scan_levels);
                 if let Some(key) = distinct_by {
-                    let key = self
+                    let field = self
                         .schema
                         .tantivy_schema()
-                        .get_field(&key.root())
+                        .get_field(&key.field.root())
                         .expect("distinct key should exist in index schema");
-                    collector = collector.distinct_by(key);
+                    collector = collector.distinct_by(field, key.nulls);
                 }
                 if let Some(state) = parallel_state_holding_shared_threshold {
                     collector = collector.with_shared_threshold(std::sync::Arc::new(
@@ -3669,7 +3675,7 @@ impl SearchIndexReader {
         });
         (
             collector
-                .merge_fruits(fruits)
+                .merge_segments(fruits, on_segment)
                 .expect("vector results should merge"),
             aggregation,
         )
@@ -5633,6 +5639,7 @@ mod tests {
         use crate::vector::metric::VectorMetric;
         Spi::run(
             "CREATE TABLE candidate_vectors (id bigint PRIMARY KEY, embedding pdb.vector(3));
+             SET paradedb.vector_allow_scalar_partition = on;
              CREATE INDEX candidate_vectors_idx ON candidate_vectors
              USING paradedb (id, embedding pdb.vector_l2_ops)
              WITH (partition_by = 'id', target_segment_count = 8, background_layer_sizes = '0');
@@ -5797,6 +5804,7 @@ mod tests {
              SET paradedb.global_mutable_segment_rows = 0;
              SET paradedb.vector_cluster_max_probe = 1;
              CREATE TABLE retry_vectors (id bigint PRIMARY KEY, embedding pdb.vector(3));
+             SET paradedb.vector_allow_scalar_partition = on;
              CREATE INDEX retry_vectors_idx ON retry_vectors
              USING paradedb (id, embedding pdb.vector_l2_ops)
              WITH (partition_by = 'id', target_segment_count = 1, background_layer_sizes = '0');
