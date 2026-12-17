@@ -17,6 +17,12 @@
 
 use crate::customscan::aggregatescan::{GroupByClause, GroupingColumn};
 use crate::postgres::customscan::aggregatescan::aggregate_type::AggregateType;
+<<<<<<< HEAD
+=======
+use crate::postgres::customscan::aggregatescan::groupby::{
+    GroupingCastResolution, resolve_grouping_cast,
+};
+>>>>>>> 91f732a (fix: declare only the ORDER BY pathkeys that Aggregate Scan sorts by (#8074))
 use crate::postgres::customscan::aggregatescan::{CustomScanBuildError, CustomScanClause};
 use crate::postgres::customscan::builders::custom_path::CustomPathBuilder;
 use crate::postgres::customscan::pullup::{Access, ResTarget, SourceContext};
@@ -134,8 +140,23 @@ impl CustomScanClause for TargetList {
                 Access::Scalar
             };
 
+<<<<<<< HEAD
             let (resolved, maybe_field_name) = unsafe {
                 find_one_resolved_var_and_fieldname(var_context, context, actual_expr, access)
+=======
+            let cast_resolution = resolve_grouping_cast(expr.cast(), actual_expr, context, access);
+            let maybe_field_name = if let Ok(GroupingCastResolution::IndexedExpr(resolved)) =
+                &cast_resolution
+            {
+                Some(resolved.field.name())
+            } else {
+                let (resolved, maybe_field_name) = unsafe {
+                    find_one_resolved_var_and_fieldname(var_context, context, actual_expr, access)
+                };
+                resolved
+                    .map(|r| r.field.name())
+                    .or_else(|| maybe_field_name.map(|f| f.into_inner()))
+>>>>>>> 91f732a (fix: declare only the ORDER BY pathkeys that Aggregate Scan sorts by (#8074))
             };
             let maybe_field_name = resolved
                 .map(|r| r.field.name())
